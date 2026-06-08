@@ -42,3 +42,6 @@ examples/*/.terraform.lock.hcl
 examples/*/*.tfstate
 examples/*/*.tfstate.backup
 examples/*/providers.tf
+
+# Scratch files from schema probes etc.
+.schema-probe.json

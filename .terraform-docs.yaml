@@ -13,6 +13,8 @@ content: |-
   - [Outputs](#outputs)
   - [Resources](#resources)
   - [Usage](#usage)
+  - [Importing existing resources](#importing-existing-resources)
+  - [Gotchas](#gotchas)
   - [Contributing](#contributing)
 
   {{ .Requirements }}
@@ -26,25 +28,110 @@ content: |-
   {{ .Resources }}
 
   ## Usage
-  
+
   > For more detailed examples navigate to `examples` folder of this repository.
 
   Module was also published via Terraform Registry and can be used as a module from the registry.
 
   ```hcl
-  module "example" {
-    source  = "wanted-cloud/..."
-    version = "x.y.z"
+  module "kms" {
+    source  = "wanted-cloud/kms-key/aws"
+    version = "~> 0.1"
+
+    description = "Application data encryption key"
+
+    alias_names = toset([
+      "alias/my-app-prod",
+    ])
   }
   ```
 
-  ### Basic usage example
+  This module is intentionally a **single-key building block** — one
+  `aws_kms_key` per module instance, plus a `for_each`-driven set of
+  `aws_kms_alias` resources keyed by alias name. The N-to-1 mapping
+  (declaring many keys) lives at the root / composition layer: callers
+  `for_each` the module or stamp explicit named instances. The building
+  block stays pure, so dependency inversion is preserved.
 
-  The minimal usage for the module is as follows:
+  This module covers the CMK + its aliases only. The following sibling
+  concerns are **deliberately out of scope** for v0.1:
+
+  - **`aws_kms_replica_key`** — multi-region replica keys (sibling module,
+    not yet shipped). When `var.multi_region = true` you can declare
+    replicas in other regions out-of-band; v0.1 doesn't yet provide the
+    `terraform-aws-kms-replica-key` building block.
+  - **`aws_kms_grant`** — programmatic per-principal grants. Grants are
+    often managed at runtime by application code (not declaratively at
+    deploy time) and would belong in a separate module if shipped.
+  - **`aws_kms_external_key`** — BYOK / imported key material. The flow
+    requires importing material via a separate AWS API call AFTER resource
+    creation, which Terraform won't manage.
+  - **`aws_kms_key_policy`** — separate-resource key policy management.
+    The key policy is owned by this module via the inline `var.policy`
+    argument; declaring a sibling `aws_kms_key_policy` against the same
+    key produces perpetual diffs (both sides try to own the policy).
+
+  ### Minimal — symmetric encrypt/decrypt key with two aliases
 
   ```hcl
-  {{ include "./examples/base/main.tf" }}
+  {{ include "./examples/01-symmetric-encrypt-decrypt/main.tf" }}
   ```
+
+  ### Asymmetric — RSA-2048 sign/verify key with explicit key policy
+
+  ```hcl
+  {{ include "./examples/02-rsa-sign-verify-explicit-policy/main.tf" }}
+  ```
+
+  ## Importing existing resources
+
+  When a KMS key already exists in the account (it predates Terraform
+  management, or was created via the console / a different tool), import
+  the key AND each of its aliases before the first `terraform apply`. The
+  key and the aliases are separate Terraform resources and must be
+  imported separately.
+
+  Import the key itself — the import id is the key id (UUID format), NOT
+  an alias or ARN:
+
+  ```bash
+  terraform import 'module.kms.aws_kms_key.this' a1b2c3d4-5e6f-7890-abcd-ef0123456789
+  ```
+
+  Import each `aws_kms_alias` — the for_each key in this module is the
+  alias name itself (including the `alias/` prefix), and the import id is
+  also the alias name:
+
+  ```bash
+  terraform import \
+    'module.kms.aws_kms_alias.this["alias/my-app-prod"]' \
+    'alias/my-app-prod'
+  ```
+
+  After import, run `terraform plan` and reconcile any drift on
+  `description`, `policy`, `key_usage`, `key_spec`, `enable_key_rotation`,
+  `rotation_period_in_days`, `multi_region`, `deletion_window_in_days`,
+  `is_enabled`, `tags`, and the set of aliases.
+
+  ## Gotchas
+
+  Read these before applying in any account that matters.
+
+  | # | Gotcha | Mitigation |
+  |---|---|---|
+  | 1 | **`terraform destroy` does NOT immediately delete the key** — AWS enforces a mandatory 7-30 day pending-deletion window. During the window the key is unusable but recoverable via `kms:CancelKeyDeletion`. There is no override — the AWS API rejects shorter values, and there is no "delete now" call. | The default `deletion_window_in_days = 30` is the AWS maximum and the safest choice: a full month to recover from accidental destroy. Lower the window only for ephemeral / sandbox environments where you accept the recovery budget shrinking. |
+  | 2 | **`alias/aws/*` is RESERVED for AWS-managed keys** — the AWS KMS service rejects any attempt to create a customer alias under that prefix. The module's alias validator rejects the prefix at plan time so the error surfaces before `terraform apply` instead of as a service-side API rejection. | Pick alias names like `alias/my-app-prod`, `alias/team/service`, etc. Never start with `alias/aws/`. |
+  | 3 | **Aliases must start with `alias/`** — the full alias is `alias/my-app-prod`, not `my-app-prod`. Common consumer mistake (especially first-time KMS users coming from S3 / CloudWatch bucket naming where there's no required prefix). | The module validates each alias_names entry against the AWS-canonical regex. Use the full prefixed form everywhere — in `var.alias_names`, in import commands, in cross-module wiring. |
+  | 4 | **Key policy is OWNED by this module via the inline `var.policy` argument** — do NOT also declare a sibling `aws_kms_key_policy` resource targeting the same key. The two resources fight to own the policy and produce perpetual diffs on every plan. (Same footgun shape as the `managed_policy_arns` inline-vs-standalone issue in `terraform-aws-iam-role`.) | Manage the key policy through `var.policy` on this module. If you need to dynamically rewrite the policy after key creation, use `jsonencode(...)` on a `data.aws_iam_policy_document` rendered from inputs — that still flows through `var.policy` and avoids the conflict. |
+  | 5 | **`enable_key_rotation = true` is rejected by AWS for any non-SYMMETRIC_DEFAULT key spec** — asymmetric (RSA_*, ECC_*, SM2) and HMAC (HMAC_*) keys do not support automatic rotation at the AWS API level. The module enforces this cross-variable constraint at plan time. | When picking a non-symmetric `key_spec`, explicitly set `enable_key_rotation = false` (overriding the module default). The validator will catch the mismatch at plan time with a clear error. |
+  | 6 | **`multi_region = true` is opt-in** — multi-region keys have different pricing, different ARN/key-id semantics (`mrk-...` prefix), and only become useful once you also declare replica keys in other regions via `aws_kms_replica_key` (sibling module, not yet shipped in v0.1). Defaulting `false` avoids the cost / complexity surprise. | Only flip `multi_region = true` when you have a concrete cross-region replication requirement AND you are prepared to add the replica wiring out-of-band (or wait for the wanted-cloud `terraform-aws-kms-replica-key` module). |
+  | 7 | **`bypass_policy_lockout_safety_check = true` is a footgun** — AWS's safety check prevents you from deploying a key policy that grants no principal access to the key. Bypassing the check can produce a key that nobody can use AND that cannot be modified (because modifying the key policy itself requires `kms:PutKeyPolicy` access — which the broken policy doesn't grant). | Leave `bypass_policy_lockout_safety_check = false` (the default). Flip to `true` only when you are CERTAIN the policy is correct AND you have a documented reason to bypass — typically only for highly specialized organizational policies that the safety check misinterprets. |
+  | 8 | **Empty `var.policy` uses the AWS-generated default policy** — which grants `kms:*` to the AWS account root (full access). This is the right choice for single-account keys consumed by services within the same account; it is the WRONG choice for cross-account shared keys (the foreign account/principal has no access). | For single-account keys, accept the AWS default (leave `var.policy = null`). For cross-account shared keys, ALWAYS set an explicit policy that grants the foreign account/principal the operations they need (`kms:Decrypt`, `kms:GenerateDataKey`, etc.) plus the standard root-account-allow-all statement. |
+  | 9 | **Key-material rotation keeps the key id, ARN, and existing ciphertext** — AWS rotates the underlying material on the configured `rotation_period_in_days` (default 365). Old ciphertext stays decryptable forever (AWS keeps every old material version). This is DIFFERENT from rotating an alias's `target_key_id` — that's a manual operation that doesn't move existing ciphertext. | Use automatic rotation for opacity / compliance with rotation requirements. To migrate ciphertext to a new key, you must re-encrypt the data application-side; pointing an alias at a new key is necessary but not sufficient. |
+  | 10 | **Aliases are mutable references** — pointing an alias at a different `target_key_id` is supported but does NOT migrate existing ciphertext. Old ciphertext still references the old key by id; calling `kms:Decrypt` on it succeeds only if the old key still exists and the caller still has access. | Treat aliases as application-facing handles for "the current key for X". On key rotation, repoint the alias AND keep the old key alive until all ciphertext has been re-encrypted under the new key. Tag the old key with a deprecation date to drive the cleanup. |
+  | 11 | **`origin = "EXTERNAL"` (BYOK) is NOT exposed in v0.1** — even though AWS supports importing your own key material, the flow requires a separate `kms:ImportKeyMaterial` API call AFTER the key is created (with the key in PendingImport state until the material is uploaded). Terraform won't manage the import, and the wanted-cloud v0.1 module intentionally doesn't expose the `origin` knob (the AWS provider 5.x doesn't expose it either — the underlying API field is derived from `custom_key_store_id` / `xks_key_id` instead). | If you need BYOK, manage the key material import out-of-band via the AWS CLI / SDK and accept that the Terraform-managed lifecycle ends at "key created, awaiting material". A dedicated `terraform-aws-kms-external-key` module would be a separate concern. |
+  | 12 | **`tags_all` includes provider-inherited tags; `aws_kms_alias` is NOT taggable** — when the AWS provider has a `default_tags` block, those tags are merged in at apply time and appear in `tags_all` on the key but not in `tags`. Aliases inherit no tags at all (the AWS API doesn't accept tags on alias resources). | Use the `tags_all` output (not `tags`) when asserting effective tag state on the key, e.g. in org-level tag-policy compliance checks. Do not expect tags on aliases — tag the key and rely on alias-to-key resolution for any tag-driven tooling. |
+
   ## Contributing
 
   _Contributions are welcomed and must follow [Code of Conduct](https://github.com/wanted-cloud/.github?tab=coc-ov-file) and common [Contributions guidelines](https://github.com/wanted-cloud/.github/blob/main/docs/CONTRIBUTING.md)._
@@ -60,4 +147,3 @@ output:
     <!-- BEGIN_TF_DOCS -->
     {{ .Content }}
     <!-- END_TF_DOCS -->
-    

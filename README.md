@@ -21,7 +21,7 @@ The following requirements are needed by this module:
 
 - <a name="requirement_terraform"></a> [terraform](#requirement\_terraform) (>= 1.9)
 
-- <a name="requirement_aws"></a> [aws](#requirement\_aws) (~> 5.0)
+- <a name="requirement_aws"></a> [aws](#requirement\_aws) (5.100.0)
 
 ## Providers
 
@@ -223,8 +223,8 @@ Description: Full tag set on the key, including any provider-level default tags 
 
 The following resources are used by this module:
 
-- [aws_kms_alias.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/kms_alias) (resource)
-- [aws_kms_key.this](https://registry.terraform.io/providers/hashicorp/aws/latest/docs/resources/kms_key) (resource)
+- [aws_kms_alias.this](https://registry.terraform.io/providers/hashicorp/aws/5.100.0/docs/resources/kms_alias) (resource)
+- [aws_kms_key.this](https://registry.terraform.io/providers/hashicorp/aws/5.100.0/docs/resources/kms_key) (resource)
 
 ## Usage
 
@@ -279,7 +279,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.0"
+      version = "5.100.0"
     }
   }
 }
@@ -325,7 +325,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = "~> 5.0"
+      version = "5.100.0"
     }
   }
 }
